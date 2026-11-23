@@ -17,12 +17,15 @@ from app.db import SessionLocal
 from app.services import monitor
 from app.services.heartbeat import heartbeat as write_heartbeat
 from app.services.process_identity import process_id
-from app.services.retention import observation_stats, prune_idle_slice, sweep_oldest
+from app.services.retention import budget_state, observation_stats, prune_idle_slice, sweep_oldest
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("nike_mp.monitor")
 
 _running = True
+#: 碎片告警的最小间隔（秒）：形态不会每小时变一次，别刷日志。
+_FRAGMENT_WARN_INTERVAL = 3600
+_last_fragment_warn = 0.0
 
 
 def _stop(*_args: object) -> None:
@@ -57,20 +60,29 @@ def main() -> None:
                 if removed:
                     logger.info("pruned %s observation row(s)", removed)
             # 硬上限兜底：per-key 清理在积压时可能整片超时、游标永不前进（两次磁盘写满
-            # 都是这个原因）。这里按最旧优先删，保证表体量与磁盘占用有硬上限。
-            size_bytes, _rows = observation_stats(session)
-            if size_bytes > settings.observation_max_bytes:
-                logger.warning(
-                    "observation table is %.1fGB (limit %.1fGB); sweeping oldest rows",
-                    size_bytes / 1024**3,
-                    settings.observation_max_bytes / 1024**3,
-                )
+            # 都是这个原因）。这里按**行数**兜底——以文件字节触发会永远为真（DELETE
+            # 不缩小文件），只会白删数据；文件大但行数达标 = 碎片，告警并等压缩。
+            global _last_fragment_warn
+            size_bytes, rows = observation_stats(session)
+            state = budget_state(size_bytes=size_bytes, rows=rows, settings=settings)
+            if state == "prune_rows":
                 for _ in range(3):
                     if not sweep_oldest(rows=settings.observation_sweep_rows):
                         break
-                    size_bytes, _rows = observation_stats(session)
-                    if size_bytes <= settings.observation_max_bytes:
+                    size_bytes, rows = observation_stats(session)
+                    if rows <= settings.observation_max_rows:
                         break
+            elif state == "fragmented":
+                moment = time.monotonic()
+                if moment - _last_fragment_warn >= _FRAGMENT_WARN_INTERVAL:
+                    _last_fragment_warn = moment
+                    logger.warning(
+                        "observation file is %.1fGB (limit %.1fGB) but rows=%s are within "
+                        "budget: fragmentation, run prune-observations --compact to reclaim",
+                        size_bytes / 1024**3,
+                        settings.observation_max_bytes / 1024**3,
+                        rows,
+                    )
             stale = [item["instance_id"] for item in report["scheduler"] if not item["alive"]]
             if not report["scheduler"]:
                 logger.warning("scheduler health: no scheduler instance has ever reported")

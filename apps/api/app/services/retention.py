@@ -140,7 +140,7 @@ _cursor: tuple | None = None
 
 #: 单片的时间/锁上限：历史表很大时单片可能很慢，宁可跳过也不能拖慢其它工作。
 SLICE_TIMEOUT_MS = 15000
-LOCK_TIMEOUT_MS = 500
+LOCK_TIMEOUT_MS = 5000
 
 
 def prune_idle_slice(*, keep: int, owner_user_id: UUID | None = None) -> int:
@@ -178,6 +178,21 @@ _STATS = text(
            (SELECT reltuples::bigint FROM pg_class WHERE relname = 'observation')
     """
 )
+
+
+def budget_state(*, size_bytes: int, rows: int, settings) -> str:
+    """观测表的预算状态：``ok`` / ``prune_rows`` / ``fragmented``。
+
+    * ``prune_rows``：行数超预算 —— 按最旧优先删（行数是唯一可用的触发条件）。
+    * ``fragmented``：行数已达标、文件仍很大 —— DELETE 腾出的页只会在表内复用，
+      需要一次 TEXT 重写（`prune-observations --compact`）才能把空间还给磁盘；
+      这里只告警，不删数据。
+    """
+    if rows > settings.observation_max_rows:
+        return "prune_rows"
+    if size_bytes > settings.observation_max_bytes:
+        return "fragmented"
+    return "ok"
 
 
 def observation_stats(session: Session) -> tuple[int, int]:
@@ -218,6 +233,18 @@ def sweep_oldest(*, rows: int = 50000) -> int:
     if deleted:
         logger.info("swept %s oldest observation row(s)", deleted)
     return deleted
+
+
+def compact_observation() -> None:
+    """整表重写，把 DELETE 腾出的页还给磁盘（``VACUUM FULL``）。
+
+    需要约等于表大小的空闲空间；空间不足时 PostgreSQL 直接报错，不会破坏数据。
+    ``VACUUM`` 不能跑在事务块里，所以单独开一个 AUTOCOMMIT 连接。
+    """
+    from app.db import engine
+
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        connection.execute(text("VACUUM FULL ANALYZE observation"))
 
 
 def prune_all(

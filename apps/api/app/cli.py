@@ -271,13 +271,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prune.add_argument("--keep", type=int, default=30, help="每个 key 保留条数（默认 30）")
     prune.add_argument("--batch", type=int, default=1000, help="每片处理多少个 key")
+    prune.add_argument(
+        "--compact", action="store_true", help="清理后整表重写，把空间还给磁盘（需要空闲空间）"
+    )
     prune.add_argument("--owner", default="", help="只清某个 owner 的 user id（默认全表）")
     prune.set_defaults(func=cmd_prune_observations)
     return parser
 
 
 def cmd_prune_observations(args: argparse.Namespace) -> int:
-    from app.services.retention import prune_all
+    from app.services.retention import compact_observation, prune_all
 
     owner = None
     if args.owner:
@@ -287,6 +290,9 @@ def cmd_prune_observations(args: argparse.Namespace) -> int:
     with _session() as db:
         removed = prune_all(db, keep=args.keep, owner_user_id=owner, keys=args.batch)
     print(f"pruned {removed} observation row(s) (keep={args.keep})")
+    if args.compact:
+        compact_observation()
+        print("compacted observation (VACUUM FULL)")
     return 0
 
 

@@ -208,6 +208,16 @@
 游标一定前进；② monitor 每拍检查表体量，超过 `observation_max_bytes`（默认 6GB）就按
 **最旧优先**删固定行数（`observation_sweep_rows`），不依赖游标，磁盘占用有硬上限。
 
+**2026-11-23 三次事故（字节触发自己也删不动）**：加上行数上限后，触发条件仍按**文件字节**——
+而 `DELETE` 永远不缩小文件，于是"超限"永远成立、每拍都在扫；同时切片/兜底的 `DELETE` 被
+外键 `observation_latest → observation`（SET NULL）与 worker 的写入抢锁，`lock_timeout=500ms`
+下全部超时，一条也没删掉（10 天涨回 3000 万行 / 12GB）。现在的规则：
+
+- 触发只看**行数**（`observation_max_rows`，默认 800 万）；文件字节只用于告警（=碎片，需要压缩）。
+- `lock_timeout` 500ms → 5s，兜底每批 5000 行，失败只跳过这一拍。
+- 碎片回收：`python -m app.cli prune-observations --compact`（`VACUUM FULL`，需要约等于表大小的空闲空间）；
+  大批量重写建议在维护窗口停 worker/scheduler 后做（生产实测 6M 行回灌约 20 分钟）。
+
 **策略**：每个 (owner, 门店, 货号, 尺码) 只保留最近 ``NIKE_MP_OBSERVATION_HISTORY_LIMIT``（默认 30）条。
 
 * **稳态**：作业收尾时跑**一小片**（默认 200 个 key）——清理按 key 滚动推进，游标在进程内。
