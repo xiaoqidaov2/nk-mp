@@ -478,25 +478,11 @@ def test_dingtalk_markdown_body_doubles_single_newlines() -> None:
 
 
 def test_dingtalk_webhook_and_app_send_markdown_with_blank_lines(monkeypatch) -> None:
-    """两条钉钉发送路径都使用补过空行的正文（群机器人走 apprise，企业机器人走 msgParam）。"""
-    sent: list[dict] = []
+    """两条钉钉发送路径都使用补过空行的正文（群机器人直调 webhook，企业机器人走 msgParam）。
 
-    class _FakeApprise:
-        def add(self, _target):  # noqa: ANN001, ANN202
-            return True
-
-        def notify(self, **kwargs):  # noqa: ANN003, ANN202
-            sent.append(kwargs)
-            return True
-
-    monkeypatch.setattr(push.apprise, "Apprise", _FakeApprise)
-    webhook = push.build_target("dingtalk", {"access_token": "tok"})
-    assert push.send_now(webhook, "标题", "第一行\n第二行", _settings(push_timeout_seconds=3)) == (
-        True,
-        None,
-    )
-    assert sent[-1]["body"] == "第一行\n\n第二行"
-
+    群机器人直调必须解析 errcode：HTTP 200 但 errcode 非 0（关键词/加签被拒）
+    算失败；正文缺关键词 .00 时自动补一行。
+    """
     calls: list[dict] = []
 
     class _Resp:
@@ -507,16 +493,40 @@ def test_dingtalk_webhook_and_app_send_markdown_with_blank_lines(monkeypatch) ->
         def json(self) -> dict:
             return self._payload
 
+    errcode = {"value": 0}
+
     def fake_post(url, **kwargs):  # noqa: ANN001, ANN003, ANN202
         calls.append({"url": url, **kwargs})
         if url == push.DINGTALK_TOKEN_URL:
             return _Resp(200, {"accessToken": "tok-123"})
+        if url == push.DINGTALK_WEBHOOK_URL:
+            return _Resp(200, {"errcode": errcode["value"], "errmsg": "ok"})
         return _Resp(200, {})
 
     monkeypatch.setattr(push.httpx, "post", fake_post)
+    webhook = push.build_target("dingtalk", {"access_token": "tok"})
+    assert push.send_now(webhook, "标题", "第一行\n第二行", _settings(push_timeout_seconds=3)) == (
+        True,
+        None,
+    )
+    assert calls[-1]["url"] == push.DINGTALK_WEBHOOK_URL
+    assert calls[-1]["params"] == {"access_token": "tok"}
+    text = calls[-1]["json"]["markdown"]["text"]
+    assert "第一行\n\n第二行" in text
+    assert ".00" in text  # 缺关键词自动补
+
+    # 已有 .00 不重复补；errcode 非 0 即使 HTTP 200 也算失败。
+    assert push.send_now(webhook, "标题", "售价 ¥899.00", _settings()) == (True, None)
+    assert calls[-1]["json"]["markdown"]["text"].count(".00") == 1
+    errcode["value"] = 310000
+    assert push.send_now(webhook, "标题", "售价 ¥899.00", _settings()) == (
+        False,
+        push.PUSH_DELIVERY_FAILED,
+    )
+    errcode["value"] = 0
     app_target = push.build_target(
         "dingtalk_app",
         {"robot_code": "ding", "robot_secret": "s", "conversation_id": "cid"},
     )
     assert push.send_now(app_target, "标题", "第一行\n第二行", _settings()) == (True, None)
-    assert '"text": "第一行\\n\\n第二行"' in calls[1]["json"]["msgParam"]
+    assert '"text": "第一行\\n\\n第二行"' in calls[-1]["json"]["msgParam"]

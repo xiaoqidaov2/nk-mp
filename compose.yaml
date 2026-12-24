@@ -12,12 +12,13 @@ x-api-env: &api-env
   NIKE_MP_DATABASE_URL: postgresql+psycopg://nike_mp:nike_mp@db:5432/nike_mp
   NIKE_MP_CREDENTIAL_KEY: ${NIKE_MP_CREDENTIAL_KEY:-}
   # 405 挑战风暴熔断：一轮里 3 家门店被挑战打满重试即整轮冷却并补跑（0=关闭）。
-  NIKE_MP_WAF_STORM_STORE_LIMIT: ${NIKE_MP_WAF_STORM_STORE_LIMIT:-3}
+  NIKE_MP_WAF_STORM_STORE_LIMIT: ${NIKE_MP_WAF_STORM_STORE_LIMIT:-25}
   # 门店级并发：被 WAF 拦掉的尝试互相重叠，墙钟不再按"被拦次数×退避"线性累加。
   NIKE_MP_STORE_CONCURRENCY: ${NIKE_MP_STORE_CONCURRENCY:-4}
   # 405 挑战的独立重试预算（只影响被拦的请求，正常请求不受影响）。
-  NIKE_MP_WAF_RETRY_LIMIT: ${NIKE_MP_WAF_RETRY_LIMIT:-12}
+  NIKE_MP_WAF_RETRY_LIMIT: ${NIKE_MP_WAF_RETRY_LIMIT:-20}
   # 405 挑战的近即时重试间隔（实测退避不提高通过率、只加时延：0.43s vs 1.00s）。
+  NIKE_MP_THROTTLE_BACKOFF_SECONDS: ${NIKE_MP_THROTTLE_BACKOFF_SECONDS:-60,180,300,600}
   NIKE_MP_WAF_RETRY_DELAY_SECONDS: ${NIKE_MP_WAF_RETRY_DELAY_SECONDS:-0.2}
   # 吞吐闸门：小时闸按「尝试」计次（含每次重试），要万级/小时必须同时放开小时闸与日预算。
   NIKE_MP_QUOTA_HOURLY_CAP: ${NIKE_MP_QUOTA_HOURLY_CAP:-900}

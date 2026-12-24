@@ -16,14 +16,18 @@ URL.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import ipaddress
 import json
 import logging
 import re
 import socket
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import apprise
 import httpx
@@ -63,7 +67,7 @@ REAUTH_REQUIRED_BODY = "你的 Nike 账号自动续期已停止，检查不会�
 
 #: 测试消息（渠道详情页的“发送测试”）。
 TEST_TITLE = "【测试】门店监控台"
-TEST_BODY = "这是一条测试消息。收到即表示该渠道可用。"
+TEST_BODY = "这是一条测试消息（参考价 ¥0.00）。收到即表示该渠道可用。"
 
 #: 请求超时兜底（Apprise 默认等待上游的秒数）。
 DEFAULT_TIMEOUT_SECONDS = 8
@@ -152,6 +156,12 @@ _FEISHU_HOOK = re.compile(r"/hook/([A-Za-z0-9_-]+)")
 DINGTALK_TOKEN_URL = "https://api.dingtalk.com/v1.0/oauth2/accessToken"
 DINGTALK_GROUP_SEND_URL = "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
 DINGTALK_DM_SEND_URL = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
+#: 钉钉群机器人自定义 Webhook：直调并解析 errcode（Apprise 只看 HTTP 状态，
+#: 关键词/加签被拒时 HTTP 仍是 200，会误报发送成功）。
+DINGTALK_WEBHOOK_URL = "https://oapi.dingtalk.com/robot/send"
+#: 客户机器人自定义关键词：价格消息天然带 .00，但售罄/系统/测试消息不保证，
+#: 发送前缺失就补一行，保证每条钉钉提醒都能过关键词校验。
+DINGTALK_KEYWORD = ".00"
 
 _CATEGORIES = (
     (EventType.RESTOCK.value, "补货"),
@@ -543,6 +553,62 @@ def _markdown_body(body: str) -> str:
     return re.sub(r"(?<!\n)\n(?!\n)", "\n\n", text)
 
 
+def _send_dingtalk_webhook(
+    target: str, title: str, body: str, settings: Settings
+) -> tuple[bool, str | None]:
+    """群机器人直调 Webhook：解析 errcode，HTTP 200 但被拒也算失败。
+
+    target 形态 ``dingtalk://[secret@]access_token/?format=markdown``
+    （见 build_target）。带 secret 时按钉钉加签规则签名；正文缺关键词
+    ``.00`` 时补一行参考价，保证过自定义关键词校验。
+    """
+    parsed = urlsplit(target)
+    netloc = parsed.netloc
+    secret = ""
+    if "@" in netloc:
+        secret, netloc = netloc.rsplit("@", 1)
+        secret = unquote(secret)
+    access_token = unquote(netloc.split(":", 1)[0].strip())
+    if not access_token:
+        return False, PUSH_TARGET_INVALID
+    if DINGTALK_KEYWORD not in title and DINGTALK_KEYWORD not in body:
+        body = f"{body.rstrip()}\n\n¥0{DINGTALK_KEYWORD}"
+    text = f"### {title}\n\n{_markdown_body(body)}"
+    params: dict[str, str] = {"access_token": access_token}
+    if secret:
+        timestamp = str(int(time.time() * 1000))
+        sign = base64.b64encode(
+            hmac.new(
+                secret.encode(),
+                f"{timestamp}\n{secret}".encode(),
+                hashlib.sha256,
+            ).digest()
+        ).decode()
+        params["timestamp"] = timestamp
+        params["sign"] = sign
+    try:
+        response = httpx.post(
+            DINGTALK_WEBHOOK_URL,
+            params=params,
+            json={"msgtype": "markdown", "markdown": {"title": title, "text": text}},
+            timeout=settings.push_timeout_seconds or DEFAULT_TIMEOUT_SECONDS,
+        )
+    except Exception:  # noqa: BLE001 - a push must never crash its caller
+        logger.warning("dingtalk webhook send raised", exc_info=True)
+        return False, PUSH_DELIVERY_FAILED
+    if response.status_code >= 400:
+        logger.warning("dingtalk webhook rejected: HTTP %s", response.status_code)
+        return False, PUSH_DELIVERY_FAILED
+    try:
+        errcode = response.json().get("errcode")
+    except Exception:  # noqa: BLE001 - 非 JSON 响应按失败处理
+        errcode = None
+    if errcode != 0:
+        logger.warning("dingtalk webhook rejected: errcode %s", errcode)
+        return False, PUSH_DELIVERY_FAILED
+    return True, None
+
+
 def send_now(
     target: str, title: str, body: str, settings: Settings
 ) -> tuple[bool, str | None]:
@@ -551,8 +617,7 @@ def send_now(
     if scheme == "dingtalkapp":
         return _send_dingtalk_app(target, title, body, settings)
     if scheme == "dingtalk":
-        # 群机器人走 ``?format=markdown``（见 build_target）：正文按 markdown 换行规则补空行。
-        body = _markdown_body(body)
+        return _send_dingtalk_webhook(target, title, body, settings)
     apobj = apprise.Apprise()
     if not apobj.add(target):
         return False, PUSH_TARGET_INVALID
